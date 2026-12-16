@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.4
+
+- Apply retention before downloading media, avoiding repeated downloads of previously excluded items.
+- Choose the newest captures consistently regardless of remote listing order; preserve prior filenames and guard against collisions.
+- Preserve local-file age retention across eviction using a local metadata ledger and report download counts.
+- Replace non-synthetic shared-album examples with placeholders and add a repository privacy regression check.
+
 ## 1.2.3
 
 - Accept Apple numbered CloudKit partition hosts while preserving existing trusted base-host and subdomain support for both iCloud domains.

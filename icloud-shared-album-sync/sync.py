@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -361,7 +363,7 @@ class ICloudClient:
     def __init__(self, timeout: int) -> None:
         self.timeout = timeout
         self.session = requests.Session()
-        self.session.headers.update({"User-Agent": "HomeAssistant-iCloud-Shared-Album-Sync/1.2.2"})
+        self.session.headers.update({"User-Agent": "HomeAssistant-iCloud-Shared-Album-Sync/1.2.4"})
 
     def _post(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -596,21 +598,89 @@ def read_index(path: Path) -> dict[str, Any]:
     return {str(item.get("guid")): item for item in items if isinstance(item, dict) and item.get("guid")}
 
 
-def unique_filenames(items: Iterable[RemoteItem], previous: dict[str, Any], destination: Path) -> dict[str, str]:
+def unique_filenames(
+    items: Iterable[RemoteItem], previous: dict[str, Any], destination: Path,
+    protected_filenames: set[str] | None = None,
+) -> dict[str, str]:
+    items = list(items)
     assigned: dict[str, str] = {}
-    claimed: set[str] = set()
+    claimed = {name.casefold() for name in (protected_filenames or set())}
+    # Reserve existing index paths first, so a new photo with the same original
+    # name cannot accidentally reuse another photo's bytes or change its URL.
     for item in items:
         old_name = str(previous.get(item.guid, {}).get("filename") or "")
-        candidate = old_name if (old_name and Path(old_name).suffix.lower() == Path(item.filename).suffix.lower()
-                                 and (destination / old_name).is_file()) else item.filename
-        folded = candidate.casefold()
-        if folded in claimed:
-            stem, suffix = os.path.splitext(candidate)
-            candidate = f"{stem}-{item.guid[:8].lower()}{suffix}"
-            folded = candidate.casefold()
-        claimed.add(folded)
+        if (old_name and Path(old_name).name == old_name
+                and Path(old_name).suffix.lower() == Path(item.filename).suffix.lower()
+                and old_name.casefold() not in claimed
+                and (destination / old_name).is_file()):
+            claimed.add(old_name.casefold())
+            assigned[item.guid] = old_name
+    # Existing media owned by a different GUID remains reserved, even when
+    # Apple removed the old item or replaced its derivative.
+    for record in previous.values():
+        old_name = str(record.get("filename") or "")
+        if old_name and Path(old_name).name == old_name and (destination / old_name).is_file():
+            claimed.add(old_name.casefold())
+    for item in items:
+        if item.guid in assigned:
+            continue
+        candidate = item.filename
+        stem, suffix = os.path.splitext(candidate)
+        counter = 0
+        while candidate.casefold() in claimed:
+            digest = hashlib.sha256(item.guid.encode()).hexdigest()[:12]
+            counter += 1
+            candidate = f"{stem}-{digest}{'-' + str(counter) if counter > 1 else ''}{suffix}"
+        claimed.add(candidate.casefold())
         assigned[item.guid] = candidate
     return assigned
+
+
+def capture_order(item: RemoteItem) -> tuple[float, str]:
+    """Newest capture first; unknown dates sort last, with stable GUID ties."""
+    try:
+        captured = datetime.fromisoformat((item.captured_at or "").replace("Z", "+00:00"))
+        if captured.tzinfo is None:
+            captured = captured.replace(tzinfo=timezone.utc)
+        timestamp = captured.timestamp()
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        timestamp = float("-inf")
+    return (-timestamp, item.guid)
+
+
+def retention_plan(
+    items: list[RemoteItem], filenames: dict[str, str], destination: Path,
+    state_path: Path, keep_days: int, max_files: int,
+) -> tuple[list[RemoteItem], dict[str, float]]:
+    """Choose media before downloading; remember age even after local eviction."""
+    try:
+        document = json.loads(state_path.read_text(encoding="utf-8"))
+        previous = document.get("first_seen", {}) if isinstance(document, dict) else {}
+        if not isinstance(previous, dict):
+            previous = {}
+    except (OSError, ValueError):
+        previous = {}
+    now = datetime.now(timezone.utc).timestamp()
+    cutoff = now - timedelta(days=keep_days).total_seconds()
+    ages: dict[str, float] = {}
+    eligible: list[RemoteItem] = []
+    for item in items:
+        target = destination / filenames[item.guid]
+        try:
+            # Preserve the existing local-file age policy on upgrade. Once a
+            # file is pruned, its recorded age prevents repeated downloads.
+            age = target.stat().st_mtime
+        except FileNotFoundError:
+            age = previous.get(item.guid, now)
+            if not isinstance(age, (int, float)) or not math.isfinite(age):
+                age = now
+        ages[item.guid] = age
+        if not keep_days or age >= cutoff:
+            eligible.append(item)
+    eligible.sort(key=capture_order)
+    if max_files:
+        eligible = eligible[:max_files]
+    return eligible, ages
 
 
 def is_valid_existing(path: Path, expected_size: int, minimum_bytes: int) -> bool:
@@ -732,13 +802,22 @@ def sync_album(album: dict[str, Any], global_config: dict[str, Any]) -> tuple[Al
     logging.info("Syncing %s into %s", name, destination)
     try:
         client = ICloudClient(timeout)
-        remote_items = client.list_album(str(album["shared_url"]), minimum_long_edge, minimum_bytes)
+        listed = client.list_album(str(album["shared_url"]), minimum_long_edge, minimum_bytes)
+        # Deduplicate repeated GUIDs and use a canonical order independent of Apple's page order.
+        remote_items = sorted({item.guid: item for item in listed}.values(), key=capture_order)
         previous = read_index(index_path)
-        filenames = unique_filenames(remote_items, previous, destination)
+        retention_path = destination / ".icloud_album_retention.json"
+        protected = {index_filename, latest_filename or "", status_path.name, retention_path.name}
+        filenames = unique_filenames(remote_items, previous, destination, protected)
+        retained_items, ages = retention_plan(
+            remote_items, filenames, destination, retention_path, keep_days, max_files
+        )
+        logging.info("Retention selected %d of %d remote item(s).", len(retained_items), len(remote_items))
         local_sizes: dict[str, int] = {}
         failures: list[str] = []
+        downloaded_guids: set[str] = set()
 
-        for item in remote_items:
+        for item in retained_items:
             filename = filenames[item.guid]
             target = destination / filename
             if is_valid_existing(target, item.expected_size, minimum_bytes):
@@ -747,6 +826,8 @@ def sync_album(album: dict[str, Any], global_config: dict[str, Any]) -> tuple[Al
                 continue
             try:
                 local_sizes[item.guid] = download_item(client.session, item, target, timeout, minimum_bytes)
+                ages[item.guid] = target.stat().st_mtime
+                downloaded_guids.add(item.guid)
                 logging.info("Downloaded: %s", filename)
             except (requests.RequestException, OSError, SyncError) as error:
                 failures.append(f"{filename}: download failed; existing library preserved")
@@ -755,14 +836,30 @@ def sync_album(album: dict[str, Any], global_config: dict[str, Any]) -> tuple[Al
         if failures:
             raise SyncError("One or more downloads failed; cleanup and index replacement skipped.")
 
-        remote_names = {filenames[item.guid] for item in remote_items}
-        protected = {index_filename, latest_filename or "", ".icloud_album_sync.json"}
+        retained_names = {filenames[item.guid] for item in retained_items}
+        atomic_write_json(retention_path, {"version": 1, "first_seen": ages})
         if mirror_missing:
-            mirror_media(destination, remote_names, protected)
-        prune_media(destination, keep_days, max_files, protected)
+            mirror_media(destination, retained_names, protected)
+        else:
+            # Keep non-remote media unless retention requires removing it.
+            # Remove explicitly excluded remote files even with mirroring off.
+            excluded = {filenames[item.guid].casefold() for item in remote_items
+                        if filenames[item.guid] not in retained_names}
+            protected_folded = {name.casefold() for name in protected | retained_names}
+            for path in media_files(destination):
+                if path.name.casefold() in excluded and path.name.casefold() not in protected_folded:
+                    path.unlink()
+                    logging.info("Pruned retained media: %s", path.name)
+            # The selected remote set takes priority; remaining slots can hold
+            # unlisted local media. A zero configured limit still means unlimited.
+            remaining = max_files - len(retained_names) if max_files else 0
+            if max_files and remaining <= 0:
+                mirror_media(destination, retained_names, protected)
+            else:
+                prune_media(destination, keep_days, remaining, protected | retained_names)
 
         indexed_items: list[dict[str, Any]] = []
-        for item in remote_items:
+        for item in retained_items:
             filename = filenames[item.guid]
             target = destination / filename
             if not target.is_file():
@@ -773,7 +870,6 @@ def sync_album(album: dict[str, Any], global_config: dict[str, Any]) -> tuple[Al
             record["path"] = public_item_path(public_base, filename)
             record["file_size"] = local_sizes.get(item.guid, target.stat().st_size)
             indexed_items.append(record)
-        indexed_items.sort(key=lambda item: item.get("captured_at") or "", reverse=True)
 
         index_document = {
             "version": 2,
@@ -796,9 +892,11 @@ def sync_album(album: dict[str, Any], global_config: dict[str, Any]) -> tuple[Al
             "synced_at": synced_at,
             "remote_items": len(remote_items),
             "indexed_items": len(indexed_items),
+            "downloaded_items": len(downloaded_guids),
             "errors": failures[:10],
         }
         atomic_write_json(status_path, status_document)
+        logging.info("Sync: %d downloaded, %d retained, %d remote.", len(downloaded_guids), len(indexed_items), len(remote_items))
         return (
             AlbumResult(
                 name=name,

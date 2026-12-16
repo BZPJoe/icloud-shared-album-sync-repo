@@ -22,10 +22,10 @@ class SyncTests(unittest.TestCase):
             ),
             "SYNTHETIC_PUBLIC_ALBUM_ID",
         )
-        self.assertIsNone(sync.modern_album_id_from_url("https://www.icloud.com/sharedalbum/#old"))
+        self.assertIsNone(sync.modern_album_id_from_url("https://www.icloud.com/sharedalbum/#SYNTHETIC_PUBLIC_ALBUM_ID"))
 
     def test_converts_current_public_album_record(self):
-        filename = b64encode(b"Dee at the lake.jpg").decode()
+        filename = b64encode(b"Example at the lake.jpg").decode()
         record = {
             "recordName": "record-guid",
             "recordType": "CPLMaster",
@@ -46,10 +46,10 @@ class SyncTests(unittest.TestCase):
         }
         item = sync.modern_record_to_item(record, minimum_long_edge=1280, minimum_bytes=100000)
         self.assertIsNotNone(item)
-        self.assertEqual(item.filename, "Dee at the lake.jpg")
+        self.assertEqual(item.filename, "Example at the lake.jpg")
         self.assertEqual(item.width, 2048)
         self.assertEqual(item.height, 1536)
-        self.assertTrue(item.source_url.endswith("/Dee%20at%20the%20lake.jpg?token=abc"))
+        self.assertTrue(item.source_url.endswith("/Example%20at%20the%20lake.jpg?token=abc"))
         self.assertEqual(item.media_type, "image")
 
     def test_current_public_album_prefers_dashboard_jpeg_over_heic_original(self):
@@ -94,25 +94,25 @@ class SyncTests(unittest.TestCase):
         self.assertFalse(sync.parse_bool("0"))
 
     def test_normalize_single_line_yaml(self):
-        source = "- name: Dee shared_url: https://example.test/#abc album_subfolder: dee"
+        source = "- name: Guest shared_url: https://example.test/#abc album_subfolder: guest"
         parsed = sync.parse_albums(source)
-        self.assertEqual(parsed[0]["name"], "Dee")
-        self.assertEqual(parsed[0]["album_subfolder"], "dee")
+        self.assertEqual(parsed[0]["name"], "Guest")
+        self.assertEqual(parsed[0]["album_subfolder"], "guest")
 
     def test_native_album_editor_data_gets_friendly_defaults(self):
         parsed = sync.parse_albums(
-            [{"name": "Dad and Janice", "shared_url": "https://example.test/#abc"}]
+            [{"name": "Guest Album", "shared_url": "https://example.test/#abc"}]
         )
-        self.assertEqual(parsed[0]["album_subfolder"], "dad-and-janice")
+        self.assertEqual(parsed[0]["album_subfolder"], "guest-album")
         self.assertEqual(parsed[0]["dest_mode"], "config_www")
         self.assertEqual(parsed[0]["media_subfolder"], "icloud-albums")
         self.assertEqual(parsed[0]["index_filename"], "index.json")
 
     def test_custom_folder_is_normalized_to_a_lowercase_dashboard_slug(self):
         parsed = sync.parse_albums(
-            [{"name": "Dee", "shared_url": "https://example.test/#abc", "album_subfolder": "Dee Visits 2026"}]
+            [{"name": "Guest", "shared_url": "https://example.test/#abc", "album_subfolder": "Guest Visits 2026"}]
         )
-        self.assertEqual(parsed[0]["album_subfolder"], "dee-visits-2026")
+        self.assertEqual(parsed[0]["album_subfolder"], "guest-visits-2026")
 
     def test_native_album_editor_json_from_options(self):
         parsed = sync.parse_albums(
