@@ -53,7 +53,7 @@ class ReleaseTests(unittest.TestCase):
         client = sync.ICloudClient(40)
         with patch.object(client, '_post', return_value={'serverErrorCode': 'TRY_AGAIN'}):
             with self.assertRaises(sync.SyncError):
-                client.list_album('https://www.icloud.com/sharedalbum/#synthetic', 0, 0)
+                client.list_album('https://www.icloud.com/sharedalbum/#SYNTHETIC_PUBLIC_ALBUM_ID', 0, 0)
 
     def test_repeated_modern_page_marker_fails_closed(self):
         client = sync.ICloudClient(40)

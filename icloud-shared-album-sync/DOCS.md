@@ -11,6 +11,7 @@ For an album whose folder name is `family`, the app creates:
     ├── index.json
     ├── latest.jpg
     ├── .icloud_album_sync.json
+    ├── .icloud_album_retention.json
     └── photos and videos…
 ```
 
@@ -31,7 +32,7 @@ Public links do not require an Apple login. The app uses Apple's short-lived ano
 
 1. Open the app's **Configuration** tab.
 2. Under **Photo albums**, choose **Add**.
-3. Enter a display name, such as `Family Photos`, `Dee`, or `Dad and Janice`.
+3. Enter a display name, such as `Family Photos` or `Guest Album`.
 4. Paste the public iCloud Shared Album link.
 5. Leave **Folder name** blank unless a dashboard already uses a specific folder. New folder names are converted to lowercase words joined with hyphens—`Family Visits` becomes `family-visits`. An explicitly configured folder that already exists is kept in place, preserving its media, indexes, and dashboard URLs.
 6. Save and restart the app.
@@ -59,10 +60,12 @@ Mirror mode only removes recognized photo and video files after Apple has return
 
 ## Retention
 
-- **Delete photos older than: 0** keeps files regardless of age.
-- **Maximum items per album: 0** disables the count limit.
-- Limits apply only to media files, never metadata.
-- Retention is applied after a successful remote listing.
+- **Delete photos older than: 0** keeps files regardless of age. A nonzero limit uses local-file modification age, or recorded first-seen age if no local copy remains. Remote-only items are recorded when first discovered, so expired copies are not downloaded again every cycle.
+- **Maximum items per album: 0** disables the count limit. A nonzero limit keeps the newest remote captures first, using a stable GUID tie-breaker; undated items come last. When mirroring is off, unlisted local media can occupy remaining slots.
+- Only retained items are downloaded; cleanup and index replacement still wait for all selected downloads to succeed.
+- Limits apply only to media files, never metadata. The local `.icloud_album_retention.json` ledger contains GUIDs and timestamps, not album links or signed asset URLs. Keep it with the album library.
+- Existing album options, catalog URLs, and index format are unchanged. On the first upgrade sync, a capped library may replace some previously retained photos to consistently select newest captures. Back up media and indexes before upgrading if you need to preserve the exact old subset.
+- The status file and sync log report the number of actually downloaded items for incremental-sync verification.
 
 ## Updating from an earlier version
 
